@@ -1,0 +1,164 @@
+pipeline {
+    agent any
+    
+    environment {
+        GITLAB_URL = 'http://gitlab.server.com/platform/model-mngmt.git'
+        HARBOR_REGISTRY = 'harbor.server.com'
+        IMAGE_NAME = 'platform/model-mngmt'
+        IMAGE_TAG = "${env.BUILD_NUMBER}"
+        CREDENTIAL_ID = 'jenkins'
+        K8S_SSH_SERVER = 'k8s-master-node'
+        MATTERMOST_ENDPOINT = 'mattermost.server.com'
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                echo 'Checking out source code from GitLab...'
+                git branch: 'main',
+                    credentialsId: "${CREDENTIAL_ID}",
+                    url: "${GITLAB_URL}"
+            }
+        }
+        
+        stage('Checkstyle') {
+            steps {
+                echo 'Running Checkstyle analysis...'
+                sh './gradlew checkstyleMain checkstyleTest'
+            }
+            post {
+                always {
+                    recordIssues(
+                        tools: [checkStyle(pattern: '**/build/reports/checkstyle/*.xml')]
+                    )
+                }
+            }
+        }
+        
+        stage('Gradle Build') {
+            steps {
+                echo 'Building with Gradle...'
+                sh '''
+                    chmod +x gradlew
+                    ./gradlew clean build
+                '''
+            }
+        }
+        
+        stage('Docker Build') {
+            steps {
+                echo 'Building Docker image with multi-layer build...'
+                script {
+                    docker.build("${HARBOR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}")
+                }
+            }
+        }
+        
+        stage('Push to Harbor') {
+            steps {
+                echo 'Pushing Docker image to Harbor...'
+                script {
+                    docker.withRegistry("http://${HARBOR_REGISTRY}", "${CREDENTIAL_ID}") {
+                        docker.image("${HARBOR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}").push()
+                        docker.image("${HARBOR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}").push('latest')
+                    }
+                }
+            }
+        }
+        
+        stage('Clean Local Images') {
+            steps {
+                echo 'Removing local Docker images to save space...'
+                sh """
+                    docker rmi ${HARBOR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} || true
+                    docker rmi ${HARBOR_REGISTRY}/${IMAGE_NAME}:latest || true
+                    docker image prune -f
+                """
+            }
+        }
+        
+        stage('Deploy to Kubernetes') {
+            steps {
+                echo 'Deploying to Kubernetes with rolling update...'
+                sshPublisher(
+                    publishers: [
+                        sshPublisherDesc(
+                            configName: "${K8S_SSH_SERVER}",
+                            transfers: [
+                                sshTransfer(
+                                    execCommand: """
+                                        kubectl set image deployment/model-mngmt model-mngmt-container=${HARBOR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} -n develop --record
+                                        
+                                        kubectl rollout status deployment/model-mngmt -n develop
+                                    """
+                                )
+                            ]
+                        )
+                    ]
+                )
+            }
+        }
+    }
+    
+    post {
+        
+        success {
+            echo 'Pipeline completed successfully'
+            script {
+                mattermostSend(
+                    color: 'good',
+                    message: """
+                        **Deployment Successful**
+                        **Project:** ${env.JOB_NAME}
+                        **Build:** #${env.BUILD_NUMBER}
+                        **Image:** ${HARBOR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                        **Duration:** ${currentBuild.durationString}
+                    """,
+                    endpoint: "${MATTERMOST_ENDPOINT}",
+                    channel: 'deployments'
+                )
+            }
+        }
+        
+        failure {
+            echo 'Pipeline failed'
+            
+            script {
+                mattermostSend(
+                    color: 'danger',
+                    message: """
+                        **Deployment Failed**
+                        **Project:** ${env.JOB_NAME}
+                        **Build:** #${env.BUILD_NUMBER}
+                        **Stage:** ${env.STAGE_NAME}
+                        **Duration:** ${currentBuild.durationString}
+                    """,
+                    endpoint: "${MATTERMOST_ENDPOINT}",
+                    channel: 'deployments'
+                )
+            }
+        }
+        
+        unstable {
+            echo 'Pipeline is unstable (tests failed but build succeeded)'
+            script {
+                mattermostSend(
+                    color: 'warning',
+                    message: """
+                        **Build Unstable**
+                        **Project:** ${env.JOB_NAME}
+                        **Build:** #${env.BUILD_NUMBER}
+                        Some tests failed but build succeeded
+                    """,
+                    endpoint: "${MATTERMOST_ENDPOINT}",
+                    channel: 'deployments'
+                )
+            }
+        }
+        
+        always {
+            cleanWs()
+        }
+    }
+}
+
